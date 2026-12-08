@@ -1,3 +1,0 @@
-
-("(in-package lem-vi-mode/binds)" "(in-package :lem-vi-mode:binds)" "(in-package :lem-vi-mode/binds)" "*motion-keymap*" "(keymap-properties *motion-keymap*
-                                     )" "(keymap-description *motion-keymap*)") 

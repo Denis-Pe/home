@@ -10,3 +10,8 @@
 !.config/picom
 !.config/lazygit
 !.lem
+!.lem/README.md
+
+# Lem writes these itself; keep them out of the repo
+.lem/history/
+.lem/lem-tutor-saves/

@@ -1,2 +1,0 @@
-
-(#A((19) BASE-CHAR . "save-current-buffer") #A((10) BASE-CHAR . "list-modes") #A((18) BASE-CHAR . "quit-active-window") #A((17) BASE-CHAR . "describe-bindings") #A((16) BASE-CHAR . "find-definitions") #A((15) BASE-CHAR . "start-lisp-repl") #A((31) BASE-CHAR . "documentation-describe-bindings") #A((7) BASE-CHAR . "go-back") #A((15) BASE-CHAR . "previous-buffer") #A((6) BASE-CHAR . "c-mode") #A((9) BASE-CHAR . "lsp-hover") #A((10) BASE-CHAR . "lsp-rename") #A((7) BASE-CHAR . "vi-mode") #A((10) BASE-CHAR . "emacs-mode")) 
