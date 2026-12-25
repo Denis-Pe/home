@@ -173,11 +173,16 @@
 ;;   up signature help and completion while typing
 ;; - popup-diagnostic: idle timer that echoes the diagnostic under point
 ;; Explicit commands (lsp-hover, lsp-signature-help, completion) still work.
+;; Typing popups also stay off while a macro records or plays: they arrive
+;; asynchronously, so keys pressed in them can't be replayed reliably.
 (defvar *lsp-auto-popups* t)
 
 (sb-int:encapsulate 'lem-lsp-mode/lsp-mode::self-insert-hook 'lsp-auto-popups
                     (lambda (fn c)
-                      (when *lsp-auto-popups* (funcall fn c))))
+                      (when (and *lsp-auto-popups*
+                                 (not (key-recording-p))
+                                 (not lem/kbdmacro::*macro-running-p*))
+                        (funcall fn c))))
 (sb-int:encapsulate 'lem-lsp-mode/lsp-mode::popup-diagnostic 'lsp-auto-popups
                     (lambda (fn)
                       (when *lsp-auto-popups* (funcall fn))))
@@ -185,6 +190,52 @@
 (define-command lsp-toggle-auto-popups () ()
   (setf *lsp-auto-popups* (not *lsp-auto-popups*))
   (message "LSP auto popups ~:[off~;on~]" *lsp-auto-popups*))
+
+;;; ------------------------------------------------------------------
+;;; Macros (q / @ / Q): record exactly the keys that were typed
+;;; ------------------------------------------------------------------
+
+;; Keys Lem puts back and reads again (the w of 3w, the key that closes a
+;; completion popup) were recorded twice.
+(sb-int:encapsulate 'lem-core::unread-key-sequence 'macro-fixes
+                    (lambda (fn kseq)
+                      (when (key-recording-p)
+                        (setf lem-core::*record-keys*
+                              (nthcdr (length kseq) lem-core::*record-keys*)))
+                      (funcall fn kseq)))
+
+;; "." and "@x" while recording also recorded every key they replayed.
+(sb-int:encapsulate 'lem-core::execute-key-sequence 'macro-fixes
+                    (lambda (fn keys)
+                      (let ((lem-core::*key-recording-p* nil))
+                        (funcall fn keys))))
+
+;; Lem skips *input-hook* while recording, which left "." with no keys to
+;; repeat.
+(sb-int:encapsulate 'lem-core::read-event-with-recording-and-run-hooks 'macro-fixes
+                    (lambda (fn &rest args)
+                      (let ((event (apply fn args)))
+                        (when (and (key-recording-p) (lem-core::key-p event))
+                          (run-hooks *input-hook* event))
+                        event)))
+
+;; Any error or abort (Escape in normal state, a motion at the end of the
+;; buffer) silently threw the recording away. Only q / C-x ) end it now.
+(defvar *ending-macro* nil)
+
+(sb-int:encapsulate 'lem/kbdmacro:kbdmacro-end 'macro-fixes
+                    (lambda (fn)
+                      (let ((*ending-macro* t))
+                        (funcall fn))))
+(sb-int:encapsulate 'lem-core::stop-record-key 'macro-fixes
+                    (lambda (fn)
+                      (when *ending-macro* (funcall fn))))
+
+;; A spare Escape in normal state must not abort the playback.
+(defmethod execute :around (mode (command lem/kbdmacro::escape) argument)
+  (unless (and lem/kbdmacro::*macro-running-p*
+               (typep (lem-vi-mode/core:current-state) 'lem-vi-mode/states:normal))
+    (call-next-method)))
 
 ;;; ------------------------------------------------------------------
 ;;; LSP: jump to next / previous diagnostic (] d, [ d), wrapping around
@@ -379,6 +430,139 @@
 (define-key lem/completion-mode::*completion-mode-keymap* "C-n" 'lem/completion-mode::completion-next-line)
 
 ;;; ------------------------------------------------------------------
+;;; C indentation: measure from the nearby lines
+;;; ------------------------------------------------------------------
+
+;; Stock c-mode re-indents the whole function in its head to find one line's
+;; column, so every multi-line initializer it disagrees with pushes all the
+;; lines below it further right. Read the column off the previous code line and
+;; the enclosing bracket instead; stock only decides what's left (line after
+;; `if (...)', broken expressions), and then only relative to the line above.
+;; `case' goes one step in from `switch' (IndentCaseLabels in .clang-format).
+(in-package :lem-c-mode)
+
+(defun line-code (point)
+  "The line's text without its indentation, trailing comment or trailing backslash."
+  (string-trim '(#\space #\tab)
+               (ppcre:regex-replace "\\s*(?://.*|/\\*.*\\*/\\s*|\\\\)$" (line-string point) "")))
+
+(defun line-column (point)
+  (with-point ((p point))
+    (point-column (back-to-indentation p))))
+
+(defun code-line-p (point)
+  "False for blank lines, comments, preprocessor lines and goto labels."
+  (with-point ((p point))
+    (back-to-indentation p)
+    (not (or (ppcre:scan "^(?:$|#|(?!default\\b)\\w+\\s*:$)" (line-code p))
+             (in-string-or-comment-p p)))))
+
+(defun previous-code-line (point)
+  (with-point ((p point))
+    (loop :while (line-offset p -1)
+          :when (code-line-p p) :return (copy-point p :temporary))))
+
+(defun enclosing-opener (point)
+  "The innermost bracket still open at POINT."
+  (with-point ((p point))
+    (and (scan-lists p -1 1 t)
+         (copy-point p :temporary))))
+
+(defun statement-line (point outside)
+  "The line where the statement on POINT's line starts, OUTSIDE being its enclosing bracket."
+  (with-point ((p point))
+    ;; Out of every bracket that was opened on an earlier line.
+    (loop :for opener := (enclosing-opener (line-start p))
+          :while (and opener (not (and outside (or (point= opener outside)
+                                                   (same-line-p outside p)))))
+          :do (move-point p opener))
+    ;; Up over `x =' and over `if (...)' without braces.
+    (loop :for previous := (previous-code-line p)
+          :while (and previous
+                      (not (ppcre:scan "[;{}:,(]$" (line-code previous)))
+                      (not (zerop (line-column p))))
+          :do (move-point p previous))
+    (copy-point p :temporary)))
+
+(defun block-column (opener)
+  "The column the bracket pair at OPENER belongs to, i.e. where its closer goes."
+  (let ((outside (enclosing-opener opener)))
+    (line-column (if (and outside (same-line-p outside opener))
+                     opener
+                     (statement-line opener outside)))))
+
+(defun stock-indents (point)
+  "The column stock c-mode gives each line from the start of the function to POINT."
+  (let ((columns (make-hash-table)))
+    (with-point ((start point))
+      (line-offset start -1)
+      (c-beginning-of-defun start 1)
+      (let ((*indent-line-function*
+              (lambda (p indent)
+                (let ((line (line-number-at-point p)))
+                  (unless (gethash line columns)
+                    (setf (gethash line columns) indent))
+                  (when (same-line-p point p)
+                    (return-from stock-indents columns))))))
+        (calc-indent-region start point)))
+    columns))
+
+(defun relative-stock-indent (point previous)
+  "Stock's indent for POINT, measured from where PREVIOUS really is."
+  (let* ((columns (stock-indents point))
+         (wanted (gethash (line-number-at-point point) columns))
+         (anchor (gethash (line-number-at-point previous) columns)))
+    (if (and wanted anchor)
+        (max 0 (+ (line-column previous) (- wanted anchor)))
+        wanted)))
+
+(defun local-indent (point)
+  (let* ((code (line-code point))
+         (size (variable-value 'indent-size :default point))
+         (previous (previous-code-line point))
+         (end (and previous (line-code previous)))
+         (opener (enclosing-opener (line-start point))))
+    (cond
+      ((null previous) 0)
+      ((ppcre:scan "^(?:#|(?!default\\b)\\w+\\s*:$)" code) 0)
+      ((and opener (ppcre:scan "^}" code))
+       (block-column opener))
+      ((and opener (ppcre:scan "^(?:case\\b|default\\s*:)" code))
+       (+ size (block-column opener)))
+      ;; The previous line opened a bracket that is still open.
+      ((and opener (same-line-p opener previous))
+       (with-point ((p opener))
+         (character-offset p 1)
+         (skip-whitespace-forward p t)
+         (cond ((not (ppcre:scan "[{(\\[]$" end)) (point-column p))
+               ((ppcre:scan "^(?:extern|namespace)\\b" end) (line-column previous))
+               ((eql #\{ (character-at opener))
+                (+ size (block-column opener)))
+               (t (+ size (line-column previous))))))
+      ;; A block's brace on its own line.
+      ((and (ppcre:scan "^{" code) (ppcre:scan "(?:\\)|\\b(?:else|do))$" end))
+       (line-column (statement-line previous opener)))
+      ((ppcre:scan "[;}]$" end)
+       (+ (line-column (statement-line previous opener))
+          (if (ppcre:scan "^(?:case\\b|default\\s*:)" end) size 0)))
+      ((and opener (ppcre:scan ",$" end))
+       (line-column (statement-line previous opener)))
+      (t (relative-stock-indent point previous)))))
+
+(defun anchored-indent (point)
+  (handler-case
+      (if (in-string-or-comment-p (line-start (copy-point point :temporary)))
+          (calc-indent point)
+          (local-indent point))
+    (error () (calc-indent point))))
+
+(defun use-anchored-indent ()
+  (setf (variable-value 'calc-indent-function :buffer) 'anchored-indent))
+(add-hook *c-mode-hook* 'use-anchored-indent)
+
+(in-package :lem-user)
+
+;;; ------------------------------------------------------------------
 ;;; Folding top-level definitions (z a toggle, z r fold all, z R unfold all)
 ;;; ------------------------------------------------------------------
 
@@ -516,6 +700,46 @@
 (add-hook *switch-to-buffer-hook* 'update-terminal-title)
 (add-hook *post-command-hook* 'update-terminal-title)
 (add-hook *exit-editor-hook* (lambda () (set-terminal-title "st")))
+
+;;; ------------------------------------------------------------------
+;;; Autosave modified files when the terminal window loses focus
+;;; ------------------------------------------------------------------
+
+;; With mode 1004 on, st sends ESC [ O on focus-out and ESC [ I on focus-in.
+;; ncurses maps each to a made-up key code, and the code maps to a function,
+;; which Lem's event queue calls directly. It isn't a key press, so pending
+;; keys and insert state are left alone.
+
+(defun save-buffers-on-focus-out ()
+  (dolist (buffer (buffer-list))
+    (when (and (buffer-filename buffer)
+               (buffer-modified-p buffer)
+               (not (buffer-read-only-p buffer)))
+      (handler-case
+          (if (changed-disk-p buffer)
+              (message "Not autosaved, file changed on disk: ~A" (buffer-name buffer))
+              (save-buffer buffer))
+        (error (c)
+          (message "Autosave failed for ~A: ~A" (buffer-name buffer) c)))))
+  (redraw-display))
+
+(defun ignore-focus-in ())
+
+(defun set-focus-reporting (on)
+  (ignore-errors
+    (with-open-file (tty "/dev/tty" :direction :output :if-exists :append)
+      (format tty "~C[?1004~A" #\Esc (if on "h" "l"))
+      (finish-output tty))))
+
+(defun bind-terminal-sequence (sequence code function)
+  (cffi:foreign-funcall "define_key" :string sequence :int code :int)
+  (setf (gethash code lem-ncurses/key::*keycode-table*) function))
+
+;; The codes are in Unicode's private use area, clear of real keys.
+(bind-terminal-sequence (format nil "~C[O" #\Esc) #xE004 'save-buffers-on-focus-out)
+(bind-terminal-sequence (format nil "~C[I" #\Esc) #xE005 'ignore-focus-in)
+(set-focus-reporting t)
+(add-hook *exit-editor-hook* (lambda () (set-focus-reporting nil)))
 
 ;;; ------------------------------------------------------------------
 ;;; Python: send top-level forms to a REPL (Poetry / .venv aware)
