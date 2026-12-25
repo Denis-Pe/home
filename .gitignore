@@ -5,12 +5,21 @@
 !.xinitrc
 !.fehbg
 !.bash_aliases
+!.home-maintenance/
 !.home-maintenance/setup.sh
+
+# A folder has to be listed before the files in it
+!.config/
 !.config/redshift.conf
-!.config/picom
-!.config/lazygit
-!.lem
+!.config/picom/
+!.config/picom/*
+!.config/lazygit/
+!.config/lazygit/config.yml
+
+!.lem/
 !.lem/README.md
+!.lem/CLAUDE.md
+!.lem/*.lisp
 
 # Lem writes these itself; keep them out of the repo
 .lem/history/
